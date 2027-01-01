@@ -60,6 +60,10 @@ export const InfoModal: React.FC<InfoModalProps> = ({ isOpen, onClose }) => {
                     </li>
                     <li className="flex items-start gap-2">
                         <span className="text-cyan-500 font-bold">•</span>
+                        <span>Preload tracks via URL params: <code className="text-cyan-300 bg-slate-800 px-1 py-0.5 rounded text-xs">?song1=...&amp;song2=...</code> (still replaceable by local files).</span>
+                    </li>
+                    <li className="flex items-start gap-2">
+                        <span className="text-cyan-500 font-bold">•</span>
                         <span>Click anywhere on the top <strong>Ruler</strong> to seek instantly.</span>
                     </li>
                 </ul>

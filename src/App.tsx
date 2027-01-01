@@ -8,10 +8,20 @@ import { BpmLog } from './components/BpmLog';
 import { ResizeHandle } from './components/ResizeHandle';
 import { AudioMeter } from './components/AudioMeter';
 import { InfoModal } from './components/InfoModal';
+import { TrackErrorModal, TrackErrorEntry } from './components/TrackErrorModal';
 import { GenreAnalyzer } from './components/GenreAnalyzer';
 import { TrackData, TrackId, WaveSurferInstance, BpmPoint, AnalyzedTrack } from './types';
 import { filterAudioBuffer, analyzeBpmFromData } from './utils/bpm';
 import { calculateTrackLoudness } from './utils/audioAnalysis';
+import {
+  TrackLoadError,
+  TrackLoadState,
+  INITIAL_TRACK_LOAD_STATE,
+  getSongParamsFromUrl,
+  extractTrackNameFromUrl,
+  fetchAudioFromUrl,
+  toTrackLoadError,
+} from './utils/urlLoader';
 import { COLOR_TRACK_A, COLOR_TRACK_B } from './constants';
 import clsx from 'clsx';
 import Footer from './components/Footer';
@@ -40,9 +50,13 @@ const App: React.FC = () => {
   // Comparator Tracks
   const [trackA, setTrackA] = useState<TrackData | null>(null);
   const [trackB, setTrackB] = useState<TrackData | null>(null);
+  const [loadStateA, setLoadStateA] = useState<TrackLoadState>(INITIAL_TRACK_LOAD_STATE);
+  const [loadStateB, setLoadStateB] = useState<TrackLoadState>(INITIAL_TRACK_LOAD_STATE);
+  const [trackReadyVersion, setTrackReadyVersion] = useState(0);
   
   // Analyzer Track
   const [trackC, setTrackC] = useState<TrackData | null>(null);
+  const [loadStateC, setLoadStateC] = useState<TrackLoadState>(INITIAL_TRACK_LOAD_STATE);
   const [bpmData, setBpmData] = useState<BpmPoint[]>([]);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [bpmInterval, setBpmInterval] = useState(0); // 0 = Auto
@@ -98,6 +112,151 @@ const App: React.FC = () => {
   // Flags
   const isSeekingRef = useRef(false);
   const isSyncingRef = useRef(false);
+
+  // URL fetch cancellation & blob URL lifecycle tracking
+  const urlAbortRefs = useRef<{ A: AbortController | null; B: AbortController | null; C: AbortController | null }>({
+    A: null,
+    B: null,
+    C: null,
+  });
+  const objectUrlsRef = useRef<{ A: string | null; B: string | null; C: string | null }>({
+    A: null,
+    B: null,
+    C: null,
+  });
+
+  const revokeTrackObjectUrl = useCallback((id: TrackId) => {
+    const existing = objectUrlsRef.current[id];
+    if (existing) {
+      URL.revokeObjectURL(existing);
+      objectUrlsRef.current[id] = null;
+    }
+  }, []);
+
+  const setTrackLoadState = useCallback(
+    (id: TrackId, updater: TrackLoadState | ((prev: TrackLoadState) => TrackLoadState)) => {
+      if (id === 'A') {
+        setLoadStateA(updater);
+      } else if (id === 'B') {
+        setLoadStateB(updater);
+      } else {
+        setLoadStateC(updater);
+      }
+    },
+    []
+  );
+
+  const loadTrackFromUrl = useCallback(
+    async (id: TrackId, url: string, customName?: string) => {
+      // Cancel any in-flight request for this deck
+      urlAbortRefs.current[id]?.abort();
+      const controller = new AbortController();
+      urlAbortRefs.current[id] = controller;
+
+      const initialName = customName || extractTrackNameFromUrl(url);
+
+      setTrackLoadState(id, {
+        status: 'downloading',
+        progress: 0,
+        loadedBytes: 0,
+        pendingName: initialName,
+        customName,
+        sourceUrl: url,
+      });
+
+      try {
+        const result = await fetchAudioFromUrl(url, {
+          signal: controller.signal,
+          onProgress: ({ progress, loadedBytes, totalBytes }) => {
+            if (controller.signal.aborted) return;
+            setTrackLoadState(id, (prev) => ({
+              ...prev,
+              status: 'downloading',
+              progress,
+              loadedBytes,
+              totalBytes,
+            }));
+          },
+        });
+
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(result.objectUrl);
+          return;
+        }
+
+        const finalName = customName || result.name;
+
+        setTrackLoadState(id, {
+          status: 'decoding',
+          progress: 100,
+          loadedBytes: result.loadedBytes,
+          totalBytes: result.totalBytes,
+          pendingName: finalName,
+          customName,
+          sourceUrl: url,
+        });
+
+        revokeTrackObjectUrl(id);
+        objectUrlsRef.current[id] = result.objectUrl;
+
+        const newTrack: TrackData = {
+          id,
+          name: finalName,
+          url: result.objectUrl,
+          duration: 0,
+        };
+
+        if (id === 'A') setTrackA(newTrack);
+        else if (id === 'B') setTrackB(newTrack);
+        else if (id === 'C') {
+          setTrackC(newTrack);
+          setBpmData([]);
+          filteredCacheRef.current = null;
+        }
+      } catch (err: unknown) {
+        if (controller.signal.aborted) return;
+        setTrackLoadState(id, {
+          status: 'error',
+          progress: null,
+          pendingName: initialName,
+          customName,
+          sourceUrl: url,
+          error: toTrackLoadError(err),
+        });
+      } finally {
+        if (urlAbortRefs.current[id] === controller) {
+          urlAbortRefs.current[id] = null;
+        }
+      }
+    },
+    [revokeTrackObjectUrl, setTrackLoadState]
+  );
+
+  // Auto-load tracks from URL query parameters (?song1=...&song2=...)
+  useEffect(() => {
+    const { song1, song2, name1, name2 } = getSongParamsFromUrl(window.location.search);
+    if (song1) {
+      loadTrackFromUrl('A', song1, name1);
+    }
+    if (song2) {
+      loadTrackFromUrl('B', song2, name2);
+    }
+
+    return () => {
+      urlAbortRefs.current.A?.abort();
+      urlAbortRefs.current.B?.abort();
+      urlAbortRefs.current.C?.abort();
+    };
+  }, [loadTrackFromUrl]);
+
+  // Revoke any remaining Object URLs on full unmount
+  useEffect(() => {
+    return () => {
+      revokeTrackObjectUrl('A');
+      revokeTrackObjectUrl('B');
+      revokeTrackObjectUrl('C');
+    };
+  }, [revokeTrackObjectUrl]);
 
   // -- Resize Handlers --
   const handleCompResizeStart = (index: number, e: React.MouseEvent) => {
@@ -253,14 +412,19 @@ const App: React.FC = () => {
     if (id === 'A') {
         wsRefA.current = instance;
         setWsInstanceA(instance);
+        setLoadStateA({ status: 'ready', progress: 100 });
+        setTrackReadyVersion(v => v + 1);
     }
     else if (id === 'B') {
         wsRefB.current = instance;
         setWsInstanceB(instance);
+        setLoadStateB({ status: 'ready', progress: 100 });
+        setTrackReadyVersion(v => v + 1);
     }
     else if (id === 'C') {
         wsRefC.current = instance;
         setWsInstanceC(instance);
+        setLoadStateC({ status: 'ready', progress: 100 });
         // Auto analyze BPM when track C is ready
         const buffer = instance.getDecodedData();
         if (buffer) {
@@ -272,11 +436,26 @@ const App: React.FC = () => {
     // Note: Volume is now handled by the central useEffect watching state
 
     // Update Duration
-    const dur = instance.getDuration();
-    setDuration(d => Math.max(d, dur));
+    if (id === 'A' || id === 'B') {
+        const durA = wsRefA.current?.getDuration() || 0;
+        const durB = wsRefB.current?.getDuration() || 0;
+        setDuration(Math.max(durA, durB));
+    } else {
+        const dur = instance.getDuration();
+        setDuration(dur);
+    }
 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab]); 
+
+  const handleTrackLoadError = useCallback((id: TrackId, error: TrackLoadError) => {
+    setTrackLoadState(id, prev => ({
+        ...prev,
+        status: 'error',
+        progress: null,
+        error,
+    }));
+  }, [setTrackLoadState]);
 
   // -- Auto Gain Calculation Effect --
   useEffect(() => {
@@ -302,7 +481,7 @@ const App: React.FC = () => {
 
     setTrackGains({ A: gainA, B: gainB });
 
-  }, [wsInstanceA, wsInstanceB]); // Recalculate if instances change (new track loaded)
+  }, [wsInstanceA, wsInstanceB, trackReadyVersion]); // Recalculate when instances or loaded tracks change
 
   // -- Volume & Effects Helper --
   // WaveSurfer v7 doesn't support 'setFilters' on the main instance.
@@ -401,7 +580,19 @@ const App: React.FC = () => {
 
 
   const handleFileUpload = (id: TrackId, file: File) => {
+    // Cancel any in-flight URL load for this deck and clear URL load/error state
+    urlAbortRefs.current[id]?.abort();
+    urlAbortRefs.current[id] = null;
+    setTrackLoadState(id, {
+      status: 'decoding',
+      progress: 100,
+      pendingName: file.name,
+    });
+
+    revokeTrackObjectUrl(id);
     const url = URL.createObjectURL(file);
+    objectUrlsRef.current[id] = url;
+
     const newTrack: TrackData = {
       id,
       name: file.name,
@@ -529,6 +720,65 @@ const App: React.FC = () => {
     }
   }, [trackA, trackB, isPlaying, activeTab, activeInstances]);
 
+  const handleDismissTrackError = useCallback((id: TrackId) => {
+    const hasExistingTrack =
+      (id === 'A' && Boolean(trackA)) ||
+      (id === 'B' && Boolean(trackB)) ||
+      (id === 'C' && Boolean(trackC));
+    setTrackLoadState(
+      id,
+      hasExistingTrack ? { status: 'ready', progress: 100 } : INITIAL_TRACK_LOAD_STATE
+    );
+  }, [trackA, trackB, trackC, setTrackLoadState]);
+
+  const activeTrackErrors: TrackErrorEntry[] = [
+    loadStateA.status === 'error'
+      ? {
+          id: 'A' as TrackId,
+          color: COLOR_TRACK_A,
+          loadState: loadStateA,
+          onDismiss: () => handleDismissTrackError('A'),
+          onRetry: loadStateA.sourceUrl
+            ? () => loadTrackFromUrl('A', loadStateA.sourceUrl!, loadStateA.customName)
+            : undefined,
+          onLoadUrl: (url: string) => loadTrackFromUrl('A', url),
+          onUpload: (file: File) => handleFileUpload('A', file),
+        }
+      : null,
+    loadStateB.status === 'error'
+      ? {
+          id: 'B' as TrackId,
+          color: COLOR_TRACK_B,
+          loadState: loadStateB,
+          onDismiss: () => handleDismissTrackError('B'),
+          onRetry: loadStateB.sourceUrl
+            ? () => loadTrackFromUrl('B', loadStateB.sourceUrl!, loadStateB.customName)
+            : undefined,
+          onLoadUrl: (url: string) => loadTrackFromUrl('B', url),
+          onUpload: (file: File) => handleFileUpload('B', file),
+        }
+      : null,
+    loadStateC.status === 'error'
+      ? {
+          id: 'C' as TrackId,
+          color: '#a855f7',
+          loadState: loadStateC,
+          onDismiss: () => handleDismissTrackError('C'),
+          onRetry: loadStateC.sourceUrl
+            ? () => loadTrackFromUrl('C', loadStateC.sourceUrl!, loadStateC.customName)
+            : undefined,
+          onLoadUrl: (url: string) => loadTrackFromUrl('C', url),
+          onUpload: (file: File) => handleFileUpload('C', file),
+        }
+      : null,
+  ].filter(Boolean) as TrackErrorEntry[];
+
+  const handleDismissAllErrors = useCallback(() => {
+    if (loadStateA.status === 'error') handleDismissTrackError('A');
+    if (loadStateB.status === 'error') handleDismissTrackError('B');
+    if (loadStateC.status === 'error') handleDismissTrackError('C');
+  }, [loadStateA.status, loadStateB.status, loadStateC.status, handleDismissTrackError]);
+
   const handleCrossfadeChange = useCallback((value: number) => {
     setCrossfade(value);
     // Volume application is handled by useEffect now
@@ -623,8 +873,11 @@ const App: React.FC = () => {
                             id="A" 
                             track={trackA} 
                             color={COLOR_TRACK_A}
+                            loadState={loadStateA}
                             onUpload={(f) => handleFileUpload('A', f)}
+                            onLoadUrl={(url) => loadTrackFromUrl('A', url)}
                             onReady={handleTrackReady}
+                            onError={handleTrackLoadError}
                             onTimeUpdate={(t) => handleTimeUpdate(t, 'A')}
                         />
                     </div>
@@ -640,8 +893,11 @@ const App: React.FC = () => {
                             id="B" 
                             track={trackB} 
                             color={COLOR_TRACK_B}
+                            loadState={loadStateB}
                             onUpload={(f) => handleFileUpload('B', f)}
+                            onLoadUrl={(url) => loadTrackFromUrl('B', url)}
                             onReady={handleTrackReady}
+                            onError={handleTrackLoadError}
                             onTimeUpdate={(t) => handleTimeUpdate(t, 'B')}
                         />
                     </div>
@@ -694,8 +950,11 @@ const App: React.FC = () => {
                             id="C" 
                             track={trackC} 
                             color="#a855f7" // Purple-500
+                            loadState={loadStateC}
                             onUpload={(f) => handleFileUpload('C', f)}
+                            onLoadUrl={(url) => loadTrackFromUrl('C', url)}
                             onReady={handleTrackReady}
+                            onError={handleTrackLoadError}
                             onTimeUpdate={(t) => handleTimeUpdate(t, 'C')}
                         />
                         {isAnalyzing && (
@@ -757,7 +1016,7 @@ const App: React.FC = () => {
 
         {/* Bottom Controls Bar (Shared but hidden in Genre view if not needed, or we can keep it for consistent footer feel) */}
         {activeTab !== 'genre' && (
-            <div className="h-24 bg-slate-950 border-t border-slate-800 p-4 z-30 flex items-center justify-center gap-8 shadow-[0_-4px_20px_rgba(0,0,0,0.5)] shrink-0">
+            <div className="min-h-[6rem] md:h-24 bg-slate-950 border-t border-slate-800 px-4 py-3 md:p-4 z-30 flex items-center justify-center gap-4 md:gap-8 shadow-[0_-4px_20px_rgba(0,0,0,0.5)] shrink-0">
             <MixerControls 
                 isPlaying={isPlaying}
                 onPlayPause={togglePlay}
@@ -784,6 +1043,9 @@ const App: React.FC = () => {
 
       {/* Info Modal */}
       <InfoModal isOpen={isInfoOpen} onClose={() => setIsInfoOpen(false)} />
+
+      {/* Track URL / CORS Error Modal (floats above all blocks, closable) */}
+      <TrackErrorModal errors={activeTrackErrors} onDismissAll={handleDismissAllErrors} />
     </div>
   );
 };
